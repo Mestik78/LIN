@@ -16,7 +16,7 @@ MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("buzzer: melody player on /dev/buzzer, SW1 start/pause/resume");
 
 #define GPIO_BUTTON 22
-#define MAX_INPUT   8192
+#define BUZZER_MAX_INPUT 8192
 #define MAX_BEAT    1000
 
 /* BEGIN PURE (also compiled by test/run.sh in user space) */
@@ -214,7 +214,7 @@ static ssize_t buzzer_write(struct file *f, const char __user *buf, size_t len, 
 	char *kbuf, *arg;
 	ssize_t ret = len;
 
-	if (len == 0 || len > MAX_INPUT)
+	if (len == 0 || len > BUZZER_MAX_INPUT)
 		return -EINVAL;
 	kbuf = memdup_user_nul(buf, len);
 	if (IS_ERR(kbuf))
