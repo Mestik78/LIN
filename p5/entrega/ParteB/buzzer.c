@@ -9,8 +9,8 @@
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>
+#include <linux/timer.h>
 #include <linux/workqueue.h>
-#include <linux/delay.h>
 #include <linux/kernel.h>
 #include <linux/string.h>
 #include <linux/fs.h>
@@ -36,8 +36,7 @@ static int gpio_button_irqn = -1;
 struct pwm_device *pwm_device = NULL;
 struct pwm_state pwm_state;
 
-/* Work descriptor */
-struct work_struct my_work;
+static struct timer_list my_timer;
 
 /* Structure to represent a note or rest in a melodic line  */
 struct music_step {
@@ -45,15 +44,10 @@ struct music_step {
 	unsigned int len : 8; /* Duration of the note */
 };
 
-enum buzzer_state {
-	BUZZER_STOPPED,
-	BUZZER_PENDING,
-	BUZZER_PLAYING,
-};
-
 static struct music_step *melody;
+static struct music_step *next_note;
 static DEFINE_SPINLOCK(buzzer_lock);
-static enum buzzer_state buzzer_state = BUZZER_STOPPED;
+static bool playing;
 static unsigned int beat = 120;
 
 static void print_button_event(struct work_struct *work)
@@ -183,48 +177,65 @@ static inline int calculate_delay_ms(unsigned int note_len,
 }
 
 /* Work's handler function */
-static void my_wq_function(struct work_struct *work)
+static void play_next_note(struct work_struct *work)
 {
-	struct music_step *next;
+	struct music_step *note;
+	unsigned long flags;
 
-	spin_lock(&buzzer_lock);
-	buzzer_state = BUZZER_PLAYING;
-	spin_unlock(&buzzer_lock);
+	note = next_note;
 
-	pwm_init_state(pwm_device, &pwm_state);
-
-	/* Play notes sequentially until end marker is found */
-	for (next = melody; !is_end_marker(next); next++) {
-		/* Obtain period from frequency */
-		pwm_state.period = freq_to_period_ns(next->freq);
-
-		/**
-		 * Disable temporarily to allow repeating the same consecutive
-		 * notes in the melodic line
-		 **/
+	if (is_end_marker(note)) {
 		pwm_disable(pwm_device);
 
-		/* If period==0, its a rest (silent note) */
-		if (pwm_state.period > 0) {
-			/* Set duty cycle to 70 to maintain the same timbre */
-			pwm_set_relative_duty_cycle(&pwm_state, 70, 100);
-			pwm_state.enabled = true;
-			/* Apply state */
-			pwm_apply_state(pwm_device, &pwm_state);
-		} else {
-			/* Disable for rest */
-			pwm_disable(pwm_device);
-		}
-
-		/* Wait for duration of the note or reset */
-		msleep(calculate_delay_ms(next->len, beat));
+		spin_lock_irqsave(&buzzer_lock, flags);
+		next_note = NULL;
+		playing = false;
+		spin_unlock_irqrestore(&buzzer_lock, flags);
+		return;
 	}
 
+	if (note == melody)
+		pwm_init_state(pwm_device, &pwm_state);
+
+	/* Obtain period from frequency */
+	pwm_state.period = freq_to_period_ns(note->freq);
+
+	/**
+	 * Disable temporarily to allow repeating the same consecutive
+	 * notes in the melodic line
+	 **/
 	pwm_disable(pwm_device);
 
-	spin_lock(&buzzer_lock);
-	buzzer_state = BUZZER_STOPPED;
-	spin_unlock(&buzzer_lock);
+	/* If period==0, its a rest (silent note) */
+	if (pwm_state.period > 0) {
+		/* Set duty cycle to 70 to maintain the same timbre */
+		pwm_set_relative_duty_cycle(&pwm_state, 70, 100);
+		pwm_state.enabled = true;
+		/* Apply state */
+		pwm_apply_state(pwm_device, &pwm_state);
+	}
+
+	spin_lock_irqsave(&buzzer_lock, flags);
+	if (playing) {
+		unsigned long delay =
+			msecs_to_jiffies(calculate_delay_ms(note->len, beat));
+
+		next_note++;
+		mod_timer(&my_timer, jiffies + delay);
+	}
+	spin_unlock_irqrestore(&buzzer_lock, flags);
+}
+
+static DECLARE_WORK(note_work, play_next_note);
+
+static void fire_timer(struct timer_list *timer)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&buzzer_lock, flags);
+	if (playing)
+		schedule_work(&note_work);
+	spin_unlock_irqrestore(&buzzer_lock, flags);
 }
 
 static ssize_t buzzer_read(struct file *file, char __user *buf, size_t len,
@@ -249,6 +260,7 @@ static int buzzer_play_music(char *text)
 {
 	struct music_step *new_melody;
 	struct music_step *old_melody;
+	unsigned long flags;
 	int ret;
 
 	if (!text || !*text)
@@ -264,20 +276,19 @@ static int buzzer_play_music(char *text)
 		return ret;
 	}
 
-	spin_lock(&buzzer_lock);
-	if (buzzer_state == BUZZER_PLAYING) {
-		spin_unlock(&buzzer_lock);
+	spin_lock_irqsave(&buzzer_lock, flags);
+	if (playing) {
+		spin_unlock_irqrestore(&buzzer_lock, flags);
 		vfree(new_melody);
 		return -EBUSY;
 	}
 
 	old_melody = melody;
 	melody = new_melody;
-	if (buzzer_state == BUZZER_STOPPED) {
-		buzzer_state = BUZZER_PENDING;
-		schedule_work(&my_work);
-	}
-	spin_unlock(&buzzer_lock);
+	next_note = melody;
+	playing = true;
+	mod_timer(&my_timer, jiffies);
+	spin_unlock_irqrestore(&buzzer_lock, flags);
 
 	vfree(old_melody);
 	return 0;
@@ -320,7 +331,11 @@ static ssize_t buzzer_write(struct file *file, const char __user *buf,
 		if (!text || kstrtouint(text, 10, &new_beat) || !new_beat) {
 			ret = -EINVAL;
 		} else {
+			unsigned long flags;
+
+			spin_lock_irqsave(&buzzer_lock, flags);
 			beat = new_beat;
+			spin_unlock_irqrestore(&buzzer_lock, flags);
 			ret = 0;
 		}
 	} else {
@@ -363,8 +378,10 @@ static int __init pwm_module_init(void)
 		return -ENOMEM;
 	}
 
-	/* Initialize work structure (with function) */
-	INIT_WORK(&my_work, my_wq_function);
+	*melody = (struct music_step){ 0, 0 };
+
+	/* Create timer */
+	timer_setup(&my_timer, fire_timer, 0);
 
 	/* Requesting Button's GPIO */
 	if ((ret = gpio_request(GPIO_BUTTON, "button"))) {
@@ -431,14 +448,21 @@ free_melody:
 
 static void __exit pwm_module_exit(void)
 {
+	unsigned long flags;
+
 	misc_deregister(&buzzer_device);
 
-	free_irq(gpio_button_irqn, NULL);
-	flush_work(&button_work);
-	gpio_free(GPIO_BUTTON);
+	spin_lock_irqsave(&buzzer_lock, flags);
+	playing = false;
+	spin_unlock_irqrestore(&buzzer_lock, flags);
 
-	/* Wait until defferred work has finished */
-	flush_work(&my_work);
+	free_irq(gpio_button_irqn, NULL);
+	del_timer_sync(&my_timer);
+	cancel_work_sync(&button_work);
+	cancel_work_sync(&note_work);
+
+	pwm_disable(pwm_device);
+	gpio_free(GPIO_BUTTON);
 	vfree(melody);
 
 	/* Release PWM device */
