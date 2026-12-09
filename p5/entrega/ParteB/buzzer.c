@@ -22,6 +22,7 @@ MODULE_LICENSE("GPL");
 #define PWM_DEVICE_NAME "pwmchip0"
 #define MAX_MELODY_SIZE PAGE_SIZE
 #define MAX_WRITE_SIZE (4 * MAX_MELODY_SIZE) /* notas como texto ocupan hasta 14 bytes, pero 4 como music_step */
+#define READ_BUFFER_SIZE 32
 
 struct pwm_device *pwm_device = NULL;
 struct pwm_state pwm_state;
@@ -44,6 +45,7 @@ enum buzzer_state {
 static struct music_step *melody;
 static DEFINE_SPINLOCK(buzzer_lock);
 static enum buzzer_state buzzer_state = BUZZER_STOPPED;
+static unsigned int beat = 120;
 
 static inline int parse_melody(char *text, struct music_step *steps,
 			       size_t capacity)
@@ -151,7 +153,6 @@ static inline int calculate_delay_ms(unsigned int note_len,
 /* Work's handler function */
 static void my_wq_function(struct work_struct *work)
 {
-	const int beat = 120; /* 120 quarter notes per minute */
 	struct music_step *next;
 
 	spin_lock(&buzzer_lock);
@@ -197,8 +198,19 @@ static void my_wq_function(struct work_struct *work)
 static ssize_t buzzer_read(struct file *file, char __user *buf, size_t len,
 			   loff_t *off)
 {
-	pr_info("buzzer: read requested %zu bytes\n", len);
-	return 0;
+	char kbuf[READ_BUFFER_SIZE];
+	size_t nr_bytes;
+
+	if (!len || *off > 0)
+		return 0;
+
+	nr_bytes = sprintf(kbuf, "beat=%u\n", beat);
+	if (len < nr_bytes)
+		return -ENOSPC;
+	if (copy_to_user(buf, kbuf, nr_bytes))
+		return -EFAULT;
+
+	return nr_bytes;
 }
 
 static int buzzer_play_music(char *text)
@@ -270,11 +282,20 @@ static ssize_t buzzer_write(struct file *file, const char __user *buf,
 	command = strsep(&text, " ");
 	if (!strcmp(command, "music")) {
 		ret = buzzer_play_music(text);
-		if (!ret)
-			ret = len;
+	} else if (!strcmp(command, "beat")) {
+		unsigned int new_beat;
+
+		if (!text || kstrtouint(text, 10, &new_beat) || !new_beat) {
+			ret = -EINVAL;
+		} else {
+			beat = new_beat;
+			ret = 0;
+		}
 	} else {
 		ret = -EINVAL;
 	}
+	if (!ret)
+		ret = len;
 
 free_buffer:
 	vfree(kbuf);
