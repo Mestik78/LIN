@@ -2,7 +2,7 @@
 #include <asm-generic/errno.h>
 #include <linux/init.h>
 #include <linux/tty.h> /* For fg_console */
-#include <linux/kd.h>  /* For KDSETLED */
+#include <linux/kd.h> /* For KDSETLED */
 #include <linux/vt_kern.h>
 #include <linux/pwm.h>
 #include <linux/workqueue.h>
@@ -11,12 +11,17 @@
 #include <linux/string.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
+#include <linux/spinlock.h>
+#include <linux/uaccess.h>
+#include <linux/vmalloc.h>
 
 MODULE_DESCRIPTION("Test-buzzer Kernel Module - FDI-UCM");
 MODULE_AUTHOR("Juan Carlos Saez");
 MODULE_LICENSE("GPL");
 
 #define PWM_DEVICE_NAME "pwmchip0"
+#define MAX_MELODY_SIZE PAGE_SIZE
+#define MAX_WRITE_SIZE (4 * MAX_MELODY_SIZE) /* notas como texto ocupan hasta 14 bytes, pero 4 como music_step */
 
 struct pwm_device *pwm_device = NULL;
 struct pwm_state pwm_state;
@@ -25,11 +30,20 @@ struct pwm_state pwm_state;
 struct work_struct my_work;
 
 /* Structure to represent a note or rest in a melodic line  */
-struct music_step
-{
+struct music_step {
 	unsigned int freq : 24; /* Frequency in centihertz */
-	unsigned int len : 8;	/* Duration of the note */
+	unsigned int len : 8; /* Duration of the note */
 };
+
+enum buzzer_state {
+	BUZZER_STOPPED,
+	BUZZER_PENDING,
+	BUZZER_PLAYING,
+};
+
+static struct music_step *melody;
+static DEFINE_SPINLOCK(buzzer_lock);
+static enum buzzer_state buzzer_state = BUZZER_STOPPED;
 
 static inline int parse_melody(char *text, struct music_step *steps,
 			       size_t capacity)
@@ -57,7 +71,8 @@ static inline int parse_melody(char *text, struct music_step *steps,
 		if (freq > 0xffffff) /* frecuencia mayor al límite */
 			return -EINVAL;
 
-		if (kstrtouint(duration_text, 16, &duration)) /* longitud invalida */
+		if (kstrtouint(duration_text, 16,
+			       &duration)) /* longitud invalida */
 			return -EINVAL;
 
 		if (duration > 0xff) /* duración mayor al límite */
@@ -66,7 +81,9 @@ static inline int parse_melody(char *text, struct music_step *steps,
 		if (freq == 0 && duration == 0) /* early terminator */
 			return -EINVAL;
 
-		if (i == capacity - 1) /* elementos en string van a superar el máximo */
+		if (i ==
+		    capacity -
+			    1) /* elementos en string van a superar el máximo */
 			return -ENOSPC;
 
 		steps[i].freq = freq;
@@ -98,7 +115,8 @@ static inline int is_end_marker(struct music_step *step)
  *  Transform note length into ms,
  * taking the beat of a quarter note as reference
  */
-static inline int calculate_delay_ms(unsigned int note_len, unsigned int qnote_ref)
+static inline int calculate_delay_ms(unsigned int note_len,
+				     unsigned int qnote_ref)
 {
 	unsigned char duration = (note_len & 0x7f);
 	unsigned char triplet = (note_len & 0x80);
@@ -130,22 +148,20 @@ static inline int calculate_delay_ms(unsigned int note_len, unsigned int qnote_r
 	return total;
 }
 
-
 /* Work's handler function */
 static void my_wq_function(struct work_struct *work)
 {
-	char melody_text[] = "19600:0x10,29366:0x10,29366:0x10,29366:0x10,31113:0x10,29366:0x10,26163:0x10,29366:0x10,29366:0x10,29366:0x10,23308:0x10,29366:0x10,19600:0x10,29366:0x10,29366:0x10,29366:0x10,31113:0x10,29366:0x10,26163:0x10,29366:0x10,29366:0x10,29366:0x10,23308:0x10,29366:0x10,19600:0x10,29366:0x10,29366:0x10,29366:0x10,31113:0x10,29366:0x10,26163:0x10,29366:0x10,29366:0x10,29366:0x10,23308:0x10,29366:0x10,26163:0x10,29366:0x10,22000:0x10,29366:0x10,23308:0x10,29366:0x10,26163:0x10,29366:0x10,22000:0x10,29366:0x10,23308:0x10,29366:0x10,19600:0x10,29366:0x10,29366:0x10,29366:0x10,31113:0x10,29366:0x10,26163:0x10,29366:0x10,29366:0x10,29366:0x10,23308:0x10,29366:0x10,19600:0x10,29366:0x10,29366:0x10,29366:0x10,31113:0x10,29366:0x10,26163:0x10,29366:0x10,29366:0x10,29366:0x10,23308:0x10,29366:0x10,19600:0x10,29366:0x10,29366:0x10,29366:0x10,31113:0x10,29366:0x10,26163:0x10,29366:0x10,29366:0x10,29366:0x10,23308:0x10,29366:0x10,26163:0x10,29366:0x10,22000:0x10,29366:0x10,23308:0x10,29366:0x10,19600:0x10,29366:0x10,17461:0x10,29366:0x10,15556:0x10,29366:0x10,14683:0x10,29366:0x10,29366:0x10,29366:0x10,31113:0x10,29366:0x10,26163:0x10,29366:0x10,29366:0x10,29366:0x10,22000:0x10,29366:0x10,14683:0x10,29366:0x10,29366:0x10,29366:0x10,31113:0x10,29366:0x10,26163:0x10,29366:0x10,29366:0x10,29366:0x10,22000:0x10,29366:0x10,14683:0x10,29366:0x10,22000:0x10,29366:0x10,26163:0x10,29366:0x10,29366:0x10,29366:0x10,31113:0x10,29366:0x10,34923:0x10,29366:0x10,29366:0x10,29366:0x10,31113:0x10,29366:0x10,26163:0x10,29366:0x10,29366:0x10,29366:0x10,23308:0x10,29366:0x10,22000:0x10,29366:0x10,14683:0x10,29366:0x10,29366:0x10,29366:0x10,31113:0x10,29366:0x10,26163:0x10,29366:0x10,29366:0x10,29366:0x10,22000:0x10,29366:0x10,14683:0x10,29366:0x10,29366:0x10,29366:0x10,31113:0x10,29366:0x10,26163:0x10,29366:0x10,29366:0x10,29366:0x10,22000:0x10,29366:0x10,14683:0x10,29366:0x10,26163:0x10,29366:0x10,29366:0x10,29366:0x10,31113:0x10,29366:0x10,34923:0x10,29366:0x10,29366:0x10,29366:0x10,31113:0x10,29366:0x10,26163:0x10,29366:0x10,29366:0x10,29366:0x10,23308:0x10,29366:0x10,26163:0x10,29366:0x10,22000:0x10,29366:0x10,19600:0x2";
-	struct music_step melodic_line[10];
 	const int beat = 120; /* 120 quarter notes per minute */
 	struct music_step *next;
 
-	if (parse_melody(melody_text, melodic_line, ARRAY_SIZE(melodic_line)))
-		return;
+	spin_lock(&buzzer_lock);
+	buzzer_state = BUZZER_PLAYING;
+	spin_unlock(&buzzer_lock);
 
 	pwm_init_state(pwm_device, &pwm_state);
 
 	/* Play notes sequentially until end marker is found */
-	for (next = melodic_line; !is_end_marker(next); next++) {
+	for (next = melody; !is_end_marker(next); next++) {
 		/* Obtain period from frequency */
 		pwm_state.period = freq_to_period_ns(next->freq);
 
@@ -172,6 +188,10 @@ static void my_wq_function(struct work_struct *work)
 	}
 
 	pwm_disable(pwm_device);
+
+	spin_lock(&buzzer_lock);
+	buzzer_state = BUZZER_STOPPED;
+	spin_unlock(&buzzer_lock);
 }
 
 static ssize_t buzzer_read(struct file *file, char __user *buf, size_t len,
@@ -181,11 +201,84 @@ static ssize_t buzzer_read(struct file *file, char __user *buf, size_t len,
 	return 0;
 }
 
+static int buzzer_play_music(char *text)
+{
+	struct music_step *new_melody;
+	struct music_step *old_melody;
+	int ret;
+
+	if (!text || !*text)
+		return -EINVAL;
+
+	new_melody = vmalloc(MAX_MELODY_SIZE);
+	if (!new_melody)
+		return -ENOMEM;
+
+	ret = parse_melody(text, new_melody, MAX_MELODY_SIZE / sizeof(*new_melody));
+	if (ret) {
+		vfree(new_melody);
+		return ret;
+	}
+
+	spin_lock(&buzzer_lock);
+	if (buzzer_state == BUZZER_PLAYING) {
+		spin_unlock(&buzzer_lock);
+		vfree(new_melody);
+		return -EBUSY;
+	}
+
+	old_melody = melody;
+	melody = new_melody;
+	if (buzzer_state == BUZZER_STOPPED) {
+		buzzer_state = BUZZER_PENDING;
+		schedule_work(&my_work);
+	}
+	spin_unlock(&buzzer_lock);
+
+	vfree(old_melody);
+	return 0;
+}
+
 static ssize_t buzzer_write(struct file *file, const char __user *buf,
 			    size_t len, loff_t *off)
 {
-	pr_info("buzzer: write received %zu bytes\n", len);
-	return len;
+	char *kbuf;
+	char *text;
+	char *command;
+	ssize_t ret;
+
+	if (!len)
+		return 0;
+	if (len > MAX_WRITE_SIZE)
+		return -ENOSPC;
+
+	kbuf = vmalloc(len + 1);
+	if (!kbuf)
+		return -ENOMEM;
+
+	if (copy_from_user(kbuf, buf, len)) {
+		ret = -EFAULT;
+		goto free_buffer;
+	}
+	kbuf[len] = '\0';
+	if (strlen(kbuf) != len) {
+		ret = -EINVAL;
+		goto free_buffer;
+	}
+
+	text = kbuf;
+	command = strsep(&text, " ");
+	if (!strcmp(command, "music")) {
+		ret = buzzer_play_music(text);
+		if (!ret)
+			ret = len;
+	} else {
+		ret = -EINVAL;
+	}
+
+free_buffer:
+	vfree(kbuf);
+	return ret;
 }
 
 static const struct file_operations buzzer_fops = {
@@ -211,17 +304,21 @@ static int __init pwm_module_init(void)
 	if (IS_ERR(pwm_device))
 		return PTR_ERR(pwm_device);
 
+	melody = vmalloc(MAX_MELODY_SIZE);
+	if (!melody) {
+		pwm_free(pwm_device);
+		return -ENOMEM;
+	}
+
 	/* Initialize work structure (with function) */
 	INIT_WORK(&my_work, my_wq_function);
 
 	ret = misc_register(&buzzer_device);
 	if (ret) {
+		vfree(melody);
 		pwm_free(pwm_device);
 		return ret;
 	}
-
-	/* Enqueue work */
-	schedule_work(&my_work);
 
 	return 0;
 }
@@ -232,6 +329,7 @@ static void __exit pwm_module_exit(void)
 
 	/* Wait until defferred work has finished */
 	flush_work(&my_work);
+	vfree(melody);
 
 	/* Release PWM device */
 	pwm_free(pwm_device);
