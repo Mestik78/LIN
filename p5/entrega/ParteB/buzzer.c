@@ -331,8 +331,6 @@ static int buzzer_play_music(char *text)
 	melody = new_melody;
 	next_note = melody;
 	note_remaining_time = -1;
-	playing = true;
-	schedule_work(&note_work);
 	spin_unlock_irqrestore(&buzzer_lock, flags);
 
 	vfree(old_melody);
