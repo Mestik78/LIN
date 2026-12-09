@@ -9,6 +9,8 @@
 #include <linux/delay.h>
 #include <linux/kernel.h>
 #include <linux/string.h>
+#include <linux/fs.h>
+#include <linux/miscdevice.h>
 
 MODULE_DESCRIPTION("Test-buzzer Kernel Module - FDI-UCM");
 MODULE_AUTHOR("Juan Carlos Saez");
@@ -172,8 +174,37 @@ static void my_wq_function(struct work_struct *work)
 	pwm_disable(pwm_device);
 }
 
+static ssize_t buzzer_read(struct file *file, char __user *buf, size_t len,
+			   loff_t *off)
+{
+	pr_info("buzzer: read requested %zu bytes\n", len);
+	return 0;
+}
+
+static ssize_t buzzer_write(struct file *file, const char __user *buf,
+			    size_t len, loff_t *off)
+{
+	pr_info("buzzer: write received %zu bytes\n", len);
+	return len;
+}
+
+static const struct file_operations buzzer_fops = {
+	.owner = THIS_MODULE,
+	.read = buzzer_read,
+	.write = buzzer_write,
+};
+
+static struct miscdevice buzzer_device = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "buzzer",
+	.fops = &buzzer_fops,
+	.mode = 0666,
+};
+
 static int __init pwm_module_init(void)
 {
+	int ret;
+
 	/* Request utilization of PWM0 device */
 	pwm_device = pwm_request(0, PWM_DEVICE_NAME);
 
@@ -183,6 +214,12 @@ static int __init pwm_module_init(void)
 	/* Initialize work structure (with function) */
 	INIT_WORK(&my_work, my_wq_function);
 
+	ret = misc_register(&buzzer_device);
+	if (ret) {
+		pwm_free(pwm_device);
+		return ret;
+	}
+
 	/* Enqueue work */
 	schedule_work(&my_work);
 
@@ -191,6 +228,8 @@ static int __init pwm_module_init(void)
 
 static void __exit pwm_module_exit(void)
 {
+	misc_deregister(&buzzer_device);
+
 	/* Wait until defferred work has finished */
 	flush_work(&my_work);
 
