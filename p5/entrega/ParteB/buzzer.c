@@ -7,6 +7,8 @@
 #include <linux/pwm.h>
 #include <linux/workqueue.h>
 #include <linux/delay.h>
+#include <linux/kernel.h>
+#include <linux/string.h>
 
 MODULE_DESCRIPTION("Test-buzzer Kernel Module - FDI-UCM");
 MODULE_AUTHOR("Juan Carlos Saez");
@@ -34,6 +36,54 @@ struct music_step
 	unsigned int freq : 24; /* Frequency in centihertz */
 	unsigned int len : 8;	/* Duration of the note */
 };
+
+static inline int parse_melody(char *text, struct music_step *steps,
+			       size_t capacity)
+{
+	char *note;
+	char *freq_text;
+	char *duration_text;
+	size_t i = 0;
+	unsigned int freq;
+	unsigned int duration;
+
+	if (capacity == 0)
+		return -ENOSPC;
+
+	while ((note = strsep(&text, ",")) != NULL) {
+		duration_text = note;
+		freq_text = strsep(&duration_text, ":");
+
+		if (!duration_text) /* falta el : */
+			return -EINVAL;
+
+		if (kstrtouint(freq_text, 10, &freq)) /* frecuencia invalida */
+			return -EINVAL;
+
+		if (freq > 0xffffff) /* frecuencia mayor al límite */
+			return -EINVAL;
+
+		if (kstrtouint(duration_text, 16, &duration)) /* longitud invalida */
+			return -EINVAL;
+
+		if (duration > 0xff) /* duración mayor al límite */
+			return -EINVAL;
+
+		if (freq == 0 && duration == 0) /* early terminator */
+			return -EINVAL;
+
+		if (i == capacity - 1) /* elementos en string van a superar el máximo */
+			return -ENOSPC;
+
+		steps[i].freq = freq;
+		steps[i].len = duration;
+		i++;
+	}
+
+	steps[i].freq = 0;
+	steps[i].len = 0;
+	return 0;
+}
 
 /* Transform frequency in centiHZ into period in nanoseconds */
 static inline unsigned int freq_to_period_ns(unsigned int frequency)
