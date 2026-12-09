@@ -1,9 +1,6 @@
 #include <linux/module.h>
 #include <asm-generic/errno.h>
 #include <linux/init.h>
-#include <linux/tty.h> /* For fg_console */
-#include <linux/kd.h> /* For KDSETLED */
-#include <linux/vt_kern.h>
 #include <linux/pwm.h>
 #include <linux/gpio.h>
 #include <linux/gpio/consumer.h>
@@ -49,29 +46,6 @@ static struct music_step *next_note;
 static DEFINE_SPINLOCK(buzzer_lock);
 static bool playing;
 static unsigned int beat = 120;
-
-static void print_button_event(struct work_struct *work)
-{
-	pr_info("buzzer: button pressed\n");
-}
-
-static DECLARE_WORK(button_work, print_button_event);
-
-/* Interrupt handler for button **/
-static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
-{
-#ifdef MANUAL_DEBOUNCE
-	static unsigned long last_interrupt = 0;
-	unsigned long diff = jiffies - last_interrupt;
-	if (diff < 20)
-		return IRQ_HANDLED;
-
-	last_interrupt = jiffies;
-#endif
-
-	schedule_work(&button_work);
-	return IRQ_HANDLED;
-}
 
 static inline int parse_melody(char *text, struct music_step *steps,
 			       size_t capacity)
@@ -179,26 +153,29 @@ static inline int calculate_delay_ms(unsigned int note_len,
 /* Work's handler function */
 static void play_next_note(struct work_struct *work)
 {
-	struct music_step *note;
+	struct music_step note;
 	unsigned long flags;
 
-	note = next_note;
-
-	if (is_end_marker(note)) {
-		pwm_disable(pwm_device);
-
-		spin_lock_irqsave(&buzzer_lock, flags);
-		next_note = NULL;
-		playing = false;
+	spin_lock_irqsave(&buzzer_lock, flags);
+	if (!playing) {
 		spin_unlock_irqrestore(&buzzer_lock, flags);
 		return;
 	}
+	note = *next_note;
 
-	if (note == melody)
+	if (is_end_marker(&note)) {
+		next_note = NULL;
+		playing = false;
+		spin_unlock_irqrestore(&buzzer_lock, flags);
+		pwm_disable(pwm_device);
+		return;
+	}
+	if (next_note == melody)
 		pwm_init_state(pwm_device, &pwm_state);
+	spin_unlock_irqrestore(&buzzer_lock, flags);
 
 	/* Obtain period from frequency */
-	pwm_state.period = freq_to_period_ns(note->freq);
+	pwm_state.period = freq_to_period_ns(note.freq);
 
 	/**
 	 * Disable temporarily to allow repeating the same consecutive
@@ -218,7 +195,7 @@ static void play_next_note(struct work_struct *work)
 	spin_lock_irqsave(&buzzer_lock, flags);
 	if (playing) {
 		unsigned long delay =
-			msecs_to_jiffies(calculate_delay_ms(note->len, beat));
+			msecs_to_jiffies(calculate_delay_ms(note.len, beat));
 
 		next_note++;
 		mod_timer(&my_timer, jiffies + delay);
@@ -236,6 +213,49 @@ static void fire_timer(struct timer_list *timer)
 	if (playing)
 		schedule_work(&note_work);
 	spin_unlock_irqrestore(&buzzer_lock, flags);
+}
+
+static void stop_playback(void)
+{
+	del_timer_sync(&my_timer);
+	cancel_work_sync(&note_work);
+	pwm_disable(pwm_device);
+}
+
+static void toggle_play_pause(struct work_struct *work)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&buzzer_lock, flags);
+	if (playing) {
+		playing = false;
+		spin_unlock_irqrestore(&buzzer_lock, flags);
+		stop_playback();
+		return;
+	}
+	if (!next_note)
+		next_note = melody;
+	playing = true;
+	schedule_work(&note_work);
+	spin_unlock_irqrestore(&buzzer_lock, flags);
+}
+
+static DECLARE_WORK(button_work, toggle_play_pause);
+
+/* Interrupt handler for button **/
+static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
+{
+#ifdef MANUAL_DEBOUNCE
+	static unsigned long last_interrupt = 0;
+	unsigned long diff = jiffies - last_interrupt;
+	if (diff < 20)
+		return IRQ_HANDLED;
+
+	last_interrupt = jiffies;
+#endif
+
+	schedule_work(&button_work);
+	return IRQ_HANDLED;
 }
 
 static ssize_t buzzer_read(struct file *file, char __user *buf, size_t len,
@@ -270,7 +290,8 @@ static int buzzer_play_music(char *text)
 	if (!new_melody)
 		return -ENOMEM;
 
-	ret = parse_melody(text, new_melody, MAX_MELODY_SIZE / sizeof(*new_melody));
+	ret = parse_melody(text, new_melody,
+			   MAX_MELODY_SIZE / sizeof(*new_melody));
 	if (ret) {
 		vfree(new_melody);
 		return ret;
@@ -364,6 +385,7 @@ static struct miscdevice buzzer_device = {
 
 static int __init pwm_module_init(void)
 {
+	unsigned long flags;
 	int ret;
 
 	/* Request utilization of PWM0 device */
@@ -437,7 +459,11 @@ static int __init pwm_module_init(void)
 
 free_button_irq:
 	free_irq(gpio_button_irqn, NULL);
-	flush_work(&button_work);
+	cancel_work_sync(&button_work);
+	spin_lock_irqsave(&buzzer_lock, flags);
+	playing = false;
+	spin_unlock_irqrestore(&buzzer_lock, flags);
+	stop_playback();
 free_button:
 	gpio_free(GPIO_BUTTON);
 free_melody:
@@ -451,17 +477,12 @@ static void __exit pwm_module_exit(void)
 	unsigned long flags;
 
 	misc_deregister(&buzzer_device);
-
+	free_irq(gpio_button_irqn, NULL);
+	cancel_work_sync(&button_work);
 	spin_lock_irqsave(&buzzer_lock, flags);
 	playing = false;
 	spin_unlock_irqrestore(&buzzer_lock, flags);
-
-	free_irq(gpio_button_irqn, NULL);
-	del_timer_sync(&my_timer);
-	cancel_work_sync(&button_work);
-	cancel_work_sync(&note_work);
-
-	pwm_disable(pwm_device);
+	stop_playback();
 	gpio_free(GPIO_BUTTON);
 	vfree(melody);
 
