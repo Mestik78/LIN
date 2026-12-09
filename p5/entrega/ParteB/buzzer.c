@@ -45,6 +45,8 @@ static struct music_step *melody;
 static struct music_step *next_note;
 static DEFINE_SPINLOCK(buzzer_lock);
 static bool playing;
+static unsigned long note_start_time;
+static long note_remaining_time = -1;
 static unsigned int beat = 120;
 
 static inline int parse_melody(char *text, struct music_step *steps,
@@ -161,6 +163,10 @@ static void play_next_note(struct work_struct *work)
 		spin_unlock_irqrestore(&buzzer_lock, flags);
 		return;
 	}
+	if (note_remaining_time == 0) {
+		note_remaining_time = -1;
+		next_note++;
+	}
 	note = *next_note;
 
 	if (is_end_marker(&note)) {
@@ -194,11 +200,17 @@ static void play_next_note(struct work_struct *work)
 
 	spin_lock_irqsave(&buzzer_lock, flags);
 	if (playing) {
-		unsigned long delay =
-			msecs_to_jiffies(calculate_delay_ms(note.len, beat));
+		unsigned long delay;
 
-		next_note++;
-		mod_timer(&my_timer, jiffies + delay);
+		if (note_remaining_time != -1) {
+			delay = note_remaining_time;
+			note_remaining_time = -1;
+		} else {
+			delay = msecs_to_jiffies(
+				calculate_delay_ms(note.len, beat));
+		}
+		note_start_time = jiffies;
+		mod_timer(&my_timer, note_start_time + delay);
 	}
 	spin_unlock_irqrestore(&buzzer_lock, flags);
 }
@@ -210,8 +222,11 @@ static void fire_timer(struct timer_list *timer)
 	unsigned long flags;
 
 	spin_lock_irqsave(&buzzer_lock, flags);
-	if (playing)
-		schedule_work(&note_work);
+	if (note_remaining_time == -1) {
+		next_note++;
+		if (playing)
+			schedule_work(&note_work);
+	}
 	spin_unlock_irqrestore(&buzzer_lock, flags);
 }
 
@@ -229,6 +244,14 @@ static void toggle_play_pause(struct work_struct *work)
 	spin_lock_irqsave(&buzzer_lock, flags);
 	if (playing) {
 		playing = false;
+		if (timer_pending(&my_timer)) {
+			unsigned long elapsed = jiffies - note_start_time;
+			unsigned long duration =
+				my_timer.expires - note_start_time;
+
+			note_remaining_time =
+				elapsed < duration ? duration - elapsed : 0;
+		}
 		spin_unlock_irqrestore(&buzzer_lock, flags);
 		stop_playback();
 		return;
@@ -307,8 +330,9 @@ static int buzzer_play_music(char *text)
 	old_melody = melody;
 	melody = new_melody;
 	next_note = melody;
+	note_remaining_time = -1;
 	playing = true;
-	mod_timer(&my_timer, jiffies);
+	schedule_work(&note_work);
 	spin_unlock_irqrestore(&buzzer_lock, flags);
 
 	vfree(old_melody);
