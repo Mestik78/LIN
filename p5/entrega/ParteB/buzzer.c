@@ -5,6 +5,10 @@
 #include <linux/kd.h> /* For KDSETLED */
 #include <linux/vt_kern.h>
 #include <linux/pwm.h>
+#include <linux/gpio.h>
+#include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
+#include <linux/jiffies.h>
 #include <linux/workqueue.h>
 #include <linux/delay.h>
 #include <linux/kernel.h>
@@ -23,6 +27,11 @@ MODULE_LICENSE("GPL");
 #define MAX_MELODY_SIZE PAGE_SIZE
 #define MAX_WRITE_SIZE (4 * MAX_MELODY_SIZE) /* notas como texto ocupan hasta 14 bytes, pero 4 como music_step */
 #define READ_BUFFER_SIZE 32
+#define MANUAL_DEBOUNCE
+
+#define GPIO_BUTTON 22
+struct gpio_desc *desc_button = NULL;
+static int gpio_button_irqn = -1;
 
 struct pwm_device *pwm_device = NULL;
 struct pwm_state pwm_state;
@@ -46,6 +55,29 @@ static struct music_step *melody;
 static DEFINE_SPINLOCK(buzzer_lock);
 static enum buzzer_state buzzer_state = BUZZER_STOPPED;
 static unsigned int beat = 120;
+
+static void print_button_event(struct work_struct *work)
+{
+	pr_info("buzzer: button pressed\n");
+}
+
+static DECLARE_WORK(button_work, print_button_event);
+
+/* Interrupt handler for button **/
+static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
+{
+#ifdef MANUAL_DEBOUNCE
+	static unsigned long last_interrupt = 0;
+	unsigned long diff = jiffies - last_interrupt;
+	if (diff < 20)
+		return IRQ_HANDLED;
+
+	last_interrupt = jiffies;
+#endif
+
+	schedule_work(&button_work);
+	return IRQ_HANDLED;
+}
 
 static inline int parse_melody(char *text, struct music_step *steps,
 			       size_t capacity)
@@ -334,19 +366,76 @@ static int __init pwm_module_init(void)
 	/* Initialize work structure (with function) */
 	INIT_WORK(&my_work, my_wq_function);
 
-	ret = misc_register(&buzzer_device);
-	if (ret) {
-		vfree(melody);
-		pwm_free(pwm_device);
-		return ret;
+	/* Requesting Button's GPIO */
+	if ((ret = gpio_request(GPIO_BUTTON, "button"))) {
+		pr_err("ERROR: GPIO %d request\n", GPIO_BUTTON);
+		goto free_melody;
 	}
 
+	/* Configure Button */
+	if (!(desc_button = gpio_to_desc(GPIO_BUTTON))) {
+		pr_err("GPIO %d is not valid\n", GPIO_BUTTON);
+		ret = -EINVAL;
+		goto free_button;
+	}
+
+	//configure the BUTTON GPIO as input
+	ret = gpiod_direction_input(desc_button);
+	if (ret)
+		goto free_button;
+
+	/*
+  ** The lines below are commented because gpiod_set_debounce is not supported
+  ** in the Raspberry pi. Debounce is handled manually in this driver.
+  */
+#ifndef MANUAL_DEBOUNCE
+	//Debounce the button with a delay of 200ms
+	if ((ret = gpiod_set_debounce(desc_button, 200)) < 0) {
+		pr_err("ERROR: gpio_set_debounce - %d\n", GPIO_BUTTON);
+		goto free_button;
+	}
+#endif
+
+	//Get the IRQ number for our GPIO
+	gpio_button_irqn = gpiod_to_irq(desc_button);
+	if (gpio_button_irqn < 0) {
+		ret = gpio_button_irqn;
+		goto free_button;
+	}
+	pr_info("IRQ Number = %d\n", gpio_button_irqn);
+
+	ret = request_irq(gpio_button_irqn, gpio_irq_handler,
+			  IRQF_TRIGGER_RISING,
+			  "button_buzzer", NULL);
+	if (ret) {
+		pr_err("my_device: cannot register IRQ ");
+		goto free_button;
+	}
+
+	ret = misc_register(&buzzer_device);
+	if (ret)
+		goto free_button_irq;
+
 	return 0;
+
+free_button_irq:
+	free_irq(gpio_button_irqn, NULL);
+	flush_work(&button_work);
+free_button:
+	gpio_free(GPIO_BUTTON);
+free_melody:
+	vfree(melody);
+	pwm_free(pwm_device);
+	return ret;
 }
 
 static void __exit pwm_module_exit(void)
 {
 	misc_deregister(&buzzer_device);
+
+	free_irq(gpio_button_irqn, NULL);
+	flush_work(&button_work);
+	gpio_free(GPIO_BUTTON);
 
 	/* Wait until defferred work has finished */
 	flush_work(&my_work);
