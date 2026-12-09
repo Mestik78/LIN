@@ -24,6 +24,8 @@ MODULE_LICENSE("GPL");
 #define MAX_MELODY_SIZE PAGE_SIZE
 #define MAX_WRITE_SIZE (4 * MAX_MELODY_SIZE) /* notas como texto ocupan hasta 14 bytes, pero 4 como music_step */
 #define READ_BUFFER_SIZE 32
+#define MIN_BEAT 20
+#define MAX_BEAT 300
 #define MANUAL_DEBOUNCE
 
 #define GPIO_BUTTON 22
@@ -286,11 +288,16 @@ static ssize_t buzzer_read(struct file *file, char __user *buf, size_t len,
 {
 	char kbuf[READ_BUFFER_SIZE];
 	size_t nr_bytes;
+	unsigned int current_beat;
+	unsigned long flags;
 
 	if (!len || *off > 0)
 		return 0;
 
-	nr_bytes = sprintf(kbuf, "beat=%u\n", beat);
+	spin_lock_irqsave(&buzzer_lock, flags);
+	current_beat = beat;
+	spin_unlock_irqrestore(&buzzer_lock, flags);
+	nr_bytes = sprintf(kbuf, "beat=%u\n", current_beat);
 	if (len < nr_bytes)
 		return -ENOSPC;
 	if (copy_to_user(buf, kbuf, nr_bytes))
@@ -371,7 +378,8 @@ static ssize_t buzzer_write(struct file *file, const char __user *buf,
 	} else if (!strcmp(command, "beat")) {
 		unsigned int new_beat;
 
-		if (!text || kstrtouint(text, 10, &new_beat) || !new_beat) {
+		if (!text || kstrtouint(text, 10, &new_beat) ||
+		    new_beat < MIN_BEAT || new_beat > MAX_BEAT) {
 			ret = -EINVAL;
 		} else {
 			unsigned long flags;
