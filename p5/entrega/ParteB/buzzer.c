@@ -303,6 +303,7 @@ static ssize_t buzzer_read(struct file *file, char __user *buf, size_t len,
 	if (copy_to_user(buf, kbuf, nr_bytes))
 		return -EFAULT;
 
+	*off += nr_bytes;
 	return nr_bytes;
 }
 
