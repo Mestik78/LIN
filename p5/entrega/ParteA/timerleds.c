@@ -2,6 +2,7 @@
 #include <linux/moduleparam.h>
 #include <asm-generic/errno.h>
 #include <linux/gpio.h>
+#include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>
 #include <linux/timer.h>
@@ -53,7 +54,7 @@ static inline int set_pi_leds(unsigned int mask)
 static void stop_start_timer(struct work_struct *work)
 {
 	if (animation_playing)
-		timer_delete_sync(&my_timer);
+		del_timer_sync(&my_timer);
 	else
 		mod_timer(&my_timer, jiffies + msecs_to_jiffies(timer_period_ms));
 
@@ -150,14 +151,6 @@ static int __init gpioint_init(void)
 	gpio_button_irqn = gpiod_to_irq(desc_button);
 	pr_info("IRQ Number = %d\n", gpio_button_irqn);
 
-	err = request_irq(gpio_button_irqn, gpio_irq_handler,
-			  IRQF_TRIGGER_RISING | IRQF_NO_AUTOEN,
-			  "button_leds", NULL);
-	if (err) {
-		pr_err("my_device: cannot register IRQ ");
-		goto err_handle;
-	}
-
 	set_pi_leds(led_animation[led_anim_pos]);
 
 	/* Create timer */
@@ -165,7 +158,15 @@ static int __init gpioint_init(void)
 	my_timer.expires = jiffies + msecs_to_jiffies(timer_period_ms);
 	/* Activate the timer for the first time */
 	add_timer(&my_timer);
-	enable_irq(gpio_button_irqn);
+
+	err = request_irq(gpio_button_irqn, gpio_irq_handler,
+			  IRQF_TRIGGER_RISING, "button_leds", NULL);
+	if (err) {
+		pr_err("my_device: cannot register IRQ ");
+		del_timer_sync(&my_timer);
+		set_pi_leds(ALL_LEDS_OFF);
+		goto err_handle;
+	}
 
 	return 0;
 err_handle:
@@ -184,7 +185,7 @@ static void __exit gpioint_exit(void)
 
 	free_irq(gpio_button_irqn, NULL);
 	flush_work(&timer_work);
-	timer_shutdown_sync(&my_timer);
+	del_timer_sync(&my_timer);
 	set_pi_leds(ALL_LEDS_OFF);
 
 	for (i = 0; i < NR_GPIO_LEDS; i++)
